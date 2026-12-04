@@ -1,572 +1,235 @@
-# -*- coding: utf-8 -*-
-"""
-ANÁLISIS ESTADÍSTICO FINAL
-Monografía: Impacto potencial del traslado de la Terminal de Buses
-en la demanda hotelera de Cochabamba.
+"""Analisis de las bases limpias entregadas por el personal del hotel."""
 
-Requiere ejecutar antes:
-1) limpiar_estadias_habitaciones.py
-2) limpiar_encuesta.py
-
-Genera resultados descriptivos e inferenciales compatibles
-con las tablas nuevas utilizadas en Tableau.
-"""
-
-import pandas as pd
-import numpy as np
-
+import argparse
 from pathlib import Path
+
+import numpy as np
+import pandas as pd
 from scipy.stats import chi2_contingency, spearmanr
 
-# ============================================================
-# CONFIGURACIÓN
-# ============================================================
-
-BASE = Path(__file__).resolve().parent
-LIMPIOS = BASE / "02_LIMPIOS"
-
-ESTADIAS = LIMPIOS / "Estadias_Limpias_Final.csv"
-HABITACIONES = LIMPIOS / "Habitaciones_Limpias_Final.csv"
-ENCUESTA = LIMPIOS / "Encuesta_Limpia_Final.csv"
-
-SALIDA = BASE / "03_RESULTADOS"
-SALIDA.mkdir(exist_ok=True)
-
-RESUMEN_HOTEL = SALIDA / "Resumen_Hotel.csv"
-RESUMEN_MENSUAL = SALIDA / "Resumen_Mensual_Hotel.csv"
-FRECUENCIAS_ENCUESTA = SALIDA / "Frecuencias_Encuesta.csv"
-CONTINGENCIA_TERMINAL = SALIDA / "Tabla_UsoTerminal_vs_Influencia.csv"
-RESULTADOS_INFERENCIA = SALIDA / "Analisis_Estadistico_Final.csv"
-RESUMEN_TXT = SALIDA / "Resumen_Analisis_Estadistico.txt"
+INFLUENCIA = ["Nada", "Poco", "Moderadamente", "Bastante", "Mucho"]
+VARIABLES_ENCUESTA = [
+    "Motivo_Viaje", "Medio_Llegada", "Motivo_Eleccion_Hotel",
+    "Importancia_Ubicacion_1a5", "Uso_Terminal_Buses", "Influencia_Traslado",
+]
+COLUMNAS_ESTADIAS = [
+    "Nro_Estadia", "Fecha_CheckIn", "Fecha_CheckOut", "Habitacion",
+    "Total_Huespedes", "Noches", "Monto_Cobrado_Bs", "Pais_Origen",
+]
 
 
-# ============================================================
-# FUNCIONES
-# ============================================================
-
-def cramers_v(tabla):
-    chi2 = chi2_contingency(tabla)[0]
-    n = tabla.to_numpy().sum()
-
-    filas, columnas = tabla.shape
-    minimo = min(filas - 1, columnas - 1)
-
-    if minimo <= 0 or n <= 0:
-        return np.nan
-
-    return np.sqrt(chi2 / (n * minimo))
-
-
-def interpretar_v(v):
-    if pd.isna(v):
-        return "No interpretable"
-    if v < 0.10:
-        return "Muy débil"
-    if v < 0.30:
-        return "Débil"
-    if v < 0.50:
-        return "Moderada"
-    return "Fuerte"
+def cargar_csv(ruta, columnas, identificador, fechas=()):
+    if not ruta.is_file():
+        raise FileNotFoundError(f"No se encontro {ruta}. Ejecuta primero la limpieza.")
+    datos = pd.read_csv(ruta)
+    faltantes = set(columnas) - set(datos.columns)
+    if faltantes:
+        raise ValueError(f"{ruta.name}: faltan columnas {sorted(faltantes)}.")
+    requeridos = datos[columnas].replace(r"^\s*$", np.nan, regex=True)
+    if datos.empty or requeridos.isna().any().any():
+        raise ValueError(f"{ruta.name}: base vacia o campos requeridos sin datos.")
+    if datos[identificador].duplicated().any():
+        raise ValueError(f"{ruta.name}: hay identificadores duplicados.")
+    for columna in fechas:
+        datos[columna] = pd.to_datetime(datos[columna], format="%Y-%m-%d", errors="raise")
+    return datos
 
 
-def interpretar_rho(rho):
-    valor = abs(rho)
-
-    if valor < 0.10:
-        return "Muy débil"
-    if valor < 0.30:
-        return "Débil"
-    if valor < 0.50:
-        return "Moderada"
-    if valor < 0.70:
-        return "Fuerte"
-    return "Muy fuerte"
-
-
-def analisis_chi2(df, variable_1, variable_2, nombre):
-    datos = df[[variable_1, variable_2]].dropna()
-
-    tabla = pd.crosstab(
-        datos[variable_1],
-        datos[variable_2]
-    )
-
-    chi2, p, gl, esperados = chi2_contingency(tabla)
-    v = cramers_v(tabla)
-
-    esperados = np.asarray(esperados)
-
-    porcentaje_esperados_menor_5 = (
-        (esperados < 5).sum()
-        / esperados.size
-        * 100
-    )
-
-    return {
-        "Analisis": nombre,
-        "Prueba": "Chi-cuadrado",
-        "Variable_1": variable_1,
-        "Variable_2": variable_2,
-        "N": len(datos),
-        "Estadistico": round(chi2, 4),
-        "Grados_Libertad": gl,
-        "P_Valor": round(p, 8),
-        "Significativo_005": "Sí" if p < 0.05 else "No",
-        "Medida_Efecto": "V de Cramér",
-        "Efecto": round(v, 4),
-        "Interpretacion_Efecto": interpretar_v(v),
-        "Minimo_Esperado": round(float(esperados.min()), 2),
-        "Pct_Celdas_Esperadas_Menor_5": round(
-            porcentaje_esperados_menor_5,
-            2
-        ),
-    }, tabla
+def validar_datos(estadias, habitaciones, encuesta):
+    for datos, columnas in [
+        (estadias, ["Nro_Estadia", "Habitacion", "Total_Huespedes", "Noches"]),
+        (habitaciones, ["Habitacion"]),
+        (encuesta, ["Nro_Encuesta", "Importancia_Ubicacion_1a5"]),
+    ]:
+        for columna in columnas:
+            valores = pd.to_numeric(datos[columna], errors="raise")
+            if not (np.isfinite(valores) & (valores > 0) & (valores % 1 == 0)).all():
+                raise ValueError(f"{columna}: se requieren enteros positivos.")
+            datos[columna] = valores
+    montos = pd.to_numeric(estadias["Monto_Cobrado_Bs"], errors="raise")
+    if not (np.isfinite(montos) & (montos >= 0)).all():
+        raise ValueError("Monto_Cobrado_Bs contiene importes invalidos.")
+    estadias["Monto_Cobrado_Bs"] = montos
+    duracion = estadias["Fecha_CheckOut"] - estadias["Fecha_CheckIn"]
+    if not duracion.eq(pd.to_timedelta(estadias["Noches"], unit="D")).all():
+        raise ValueError("Las noches no coinciden con las fechas de ingreso y salida.")
+    if not estadias["Habitacion"].isin(habitaciones["Habitacion"]).all():
+        raise ValueError("Hay estadias con habitaciones ausentes del inventario.")
+    for columna, categorias in {
+        "Importancia_Ubicacion_1a5": range(1, 6),
+        "Uso_Terminal_Buses": ["No", "S\u00ed"],
+        "Influencia_Traslado": INFLUENCIA,
+    }.items():
+        if not encuesta[columna].isin(categorias).all():
+            raise ValueError(f"{columna}: hay categorias fuera del catalogo.")
 
 
-# ============================================================
-# 1. CARGAR DATOS
-# ============================================================
-
-for archivo in [ESTADIAS, HABITACIONES, ENCUESTA]:
-    if not archivo.exists():
-        raise FileNotFoundError(
-            f"No se encontró {archivo}. "
-            "Ejecuta primero los scripts de limpieza."
-        )
-
-estadias = pd.read_csv(
-    ESTADIAS,
-    parse_dates=["Fecha_CheckIn", "Fecha_CheckOut"]
-)
-
-habitaciones = pd.read_csv(HABITACIONES)
-
-encuesta = pd.read_csv(
-    ENCUESTA,
-    parse_dates=["Fecha_Encuesta"]
-)
+def resumir_hotel(estadias, habitaciones):
+    huespedes = estadias["Total_Huespedes"].sum()
+    noches = estadias["Noches"].sum()
+    monto = estadias["Monto_Cobrado_Bs"].sum()
+    nacionales = estadias.loc[estadias["Pais_Origen"].eq("Bolivia"), "Total_Huespedes"].sum()
+    indicadores = {
+        "Estadias": len(estadias),
+        "Huespedes acumulados": huespedes,
+        "Noches vendidas": noches,
+        "Estancia media (noches)": round(noches / len(estadias), 2),
+        "Monto cobrado total (Bs)": round(monto, 2),
+        "Tarifa efectiva media por noche (Bs)": round(monto / noches, 2),
+        "Huespedes nacionales (%)": round(100 * nacionales / huespedes, 2),
+        "Habitaciones del hotel": habitaciones["Habitacion"].nunique(),
+    }
+    return pd.DataFrame(indicadores.items(), columns=["Indicador", "Valor"])
 
 
-# ============================================================
-# 2. ESTADÍSTICA DESCRIPTIVA DEL HOTEL
-# ============================================================
-
-n_estadias = len(estadias)
-total_huespedes = int(estadias["Total_Huespedes"].sum())
-total_noches = int(estadias["Noches"].sum())
-monto_total = float(estadias["Monto_Cobrado_Bs"].sum())
-
-estancia_media = (
-    total_noches / n_estadias
-    if n_estadias
-    else np.nan
-)
-
-tarifa_efectiva_noche = (
-    monto_total / total_noches
-    if total_noches
-    else np.nan
-)
-
-huespedes_nacionales = int(
-    estadias.loc[
-        estadias["Pais_Origen"].eq("Bolivia"),
-        "Total_Huespedes"
-    ].sum()
-)
-
-pct_nacionales = (
-    huespedes_nacionales / total_huespedes * 100
-    if total_huespedes
-    else np.nan
-)
-
-resumen_hotel = pd.DataFrame([
-    {"Indicador": "Estadías", "Valor": n_estadias},
-    {"Indicador": "Huéspedes acumulados", "Valor": total_huespedes},
-    {"Indicador": "Noches vendidas", "Valor": total_noches},
-    {"Indicador": "Estancia media (noches)", "Valor": round(estancia_media, 2)},
-    {"Indicador": "Monto cobrado total (Bs)", "Valor": round(monto_total, 2)},
-    {
-        "Indicador": "Tarifa efectiva media por noche (Bs)",
-        "Valor": round(tarifa_efectiva_noche, 2)
-    },
-    {
-        "Indicador": "Huéspedes nacionales (%)",
-        "Valor": round(pct_nacionales, 2)
-    },
-    {
-        "Indicador": "Habitaciones del hotel",
-        "Valor": int(habitaciones["Habitacion"].nunique())
-    },
-])
-
-resumen_hotel.to_csv(
-    RESUMEN_HOTEL,
-    index=False,
-    encoding="utf-8-sig"
-)
-
-
-# ============================================================
-# 3. RESUMEN MENSUAL
-# ============================================================
-
-estadias["Anio_Mes"] = (
-    estadias["Fecha_CheckIn"]
-    .dt.to_period("M")
-    .astype(str)
-)
-
-resumen_mensual = (
-    estadias
-    .groupby("Anio_Mes", as_index=False)
-    .agg(
-        Estadias=("Nro_Estadia", "nunique"),
+def resumir_meses(estadias):
+    # El resumen mensual se agrupa por la fecha de ingreso.
+    meses = estadias["Fecha_CheckIn"].dt.to_period("M").astype(str)
+    resumen = estadias.assign(Anio_Mes=meses).groupby("Anio_Mes", as_index=False).agg(
+        Estadias=("Nro_Estadia", "size"),
         Huespedes=("Total_Huespedes", "sum"),
         Noches=("Noches", "sum"),
         Monto_Cobrado_Bs=("Monto_Cobrado_Bs", "sum"),
     )
-)
-
-resumen_mensual["Estancia_Media"] = (
-    resumen_mensual["Noches"]
-    / resumen_mensual["Estadias"]
-)
-
-resumen_mensual["Tarifa_Efectiva_Noche_Bs"] = (
-    resumen_mensual["Monto_Cobrado_Bs"]
-    / resumen_mensual["Noches"]
-)
-
-resumen_mensual = resumen_mensual.round({
-    "Monto_Cobrado_Bs": 2,
-    "Estancia_Media": 2,
-    "Tarifa_Efectiva_Noche_Bs": 2,
-})
-
-resumen_mensual.to_csv(
-    RESUMEN_MENSUAL,
-    index=False,
-    encoding="utf-8-sig"
-)
+    resumen["Estancia_Media"] = resumen["Noches"] / resumen["Estadias"]
+    resumen["Tarifa_Efectiva_Noche_Bs"] = resumen["Monto_Cobrado_Bs"] / resumen["Noches"]
+    return resumen.round({
+        "Monto_Cobrado_Bs": 2, "Estancia_Media": 2, "Tarifa_Efectiva_Noche_Bs": 2,
+    })
 
 
-# ============================================================
-# 4. FRECUENCIAS DE LA ENCUESTA
-# ============================================================
-
-variables_encuesta = [
-    "Motivo_Viaje",
-    "Medio_Llegada",
-    "Motivo_Eleccion_Hotel",
-    "Importancia_Ubicacion_1a5",
-    "Uso_Terminal_Buses",
-    "Influencia_Traslado",
-]
-
-frecuencias = []
-
-for variable in variables_encuesta:
-    conteos = encuesta[variable].value_counts(dropna=False)
-    porcentajes = (
-        encuesta[variable]
-        .value_counts(normalize=True, dropna=False)
-        .mul(100)
+def resumir_encuesta(encuesta):
+    filas = []
+    for variable in VARIABLES_ENCUESTA:
+        for categoria, frecuencia in encuesta[variable].value_counts().items():
+            filas.append({
+                "Variable": variable, "Categoria": categoria,
+                "Frecuencia": int(frecuencia),
+                "Porcentaje": round(100 * frecuencia / len(encuesta), 2),
+            })
+    indicadores = {
+        "Uso de terminal": encuesta["Uso_Terminal_Buses"].eq("S\u00ed"),
+        "Ubicacion importante o muy importante": encuesta["Importancia_Ubicacion_1a5"].isin([4, 5]),
+        "Influencia bastante o mucho": encuesta["Influencia_Traslado"].isin(INFLUENCIA[3:]),
+        "Influencia moderada o mayor": encuesta["Influencia_Traslado"].isin(INFLUENCIA[2:]),
+    }
+    resumen = "\n".join(
+        f"{nombre}: {int(mascara.sum())} ({100 * mascara.mean():.2f}%)"
+        for nombre, mascara in indicadores.items()
     )
-
-    for categoria, n in conteos.items():
-        frecuencias.append({
-            "Variable": variable,
-            "Categoria": categoria,
-            "Frecuencia": int(n),
-            "Porcentaje": round(float(porcentajes.loc[categoria]), 2),
-        })
-
-frecuencias_df = pd.DataFrame(frecuencias)
-
-frecuencias_df.to_csv(
-    FRECUENCIAS_ENCUESTA,
-    index=False,
-    encoding="utf-8-sig"
-)
+    return pd.DataFrame(filas), resumen
 
 
-# ============================================================
-# 5. INDICADORES CLAVE DE ENCUESTA
-# ============================================================
-
-n_encuestas = len(encuesta)
-
-uso_terminal_si = int(
-    encuesta["Uso_Terminal_Buses"].eq("Sí").sum()
-)
-
-pct_uso_terminal = (
-    uso_terminal_si / n_encuestas * 100
-    if n_encuestas
-    else np.nan
-)
-
-ubicacion_importante = int(
-    encuesta["Importancia_Ubicacion_1a5"]
-    .isin([4, 5])
-    .sum()
-)
-
-pct_ubicacion_importante = (
-    ubicacion_importante / n_encuestas * 100
-    if n_encuestas
-    else np.nan
-)
-
-influencia_alta = int(
-    encuesta["Influencia_Traslado"]
-    .isin(["Bastante", "Mucho"])
-    .sum()
-)
-
-pct_influencia_alta = (
-    influencia_alta / n_encuestas * 100
-    if n_encuestas
-    else np.nan
-)
-
-influencia_moderada_o_mas = int(
-    encuesta["Influencia_Traslado"]
-    .isin(["Moderadamente", "Bastante", "Mucho"])
-    .sum()
-)
-
-pct_influencia_moderada_o_mas = (
-    influencia_moderada_o_mas / n_encuestas * 100
-    if n_encuestas
-    else np.nan
-)
+def interpretar_efecto(valor, spearman=False):
+    if not np.isfinite(valor):
+        return "No interpretable"
+    # Cortes descriptivos del proyecto: no son umbrales universales.
+    cortes = [(0.10, "Muy debil"), (0.30, "Debil"), (0.50, "Moderada")]
+    cortes += [(0.70, "Fuerte"), (np.inf, "Muy fuerte")] if spearman else [(np.inf, "Fuerte")]
+    return next(etiqueta for limite, etiqueta in cortes if abs(valor) < limite)
 
 
-# ============================================================
-# 6. CHI-CUADRADO:
-#    USO DE TERMINAL VS INFLUENCIA DEL TRASLADO
-# ============================================================
-
-resultado_chi, tabla_terminal = analisis_chi2(
-    encuesta,
-    "Uso_Terminal_Buses",
-    "Influencia_Traslado",
-    "Uso de terminal vs influencia del traslado"
-)
-
-# Orden lógico de las columnas.
-orden_influencia = [
-    "Nada",
-    "Poco",
-    "Moderadamente",
-    "Bastante",
-    "Mucho",
-]
-
-tabla_terminal = tabla_terminal.reindex(
-    columns=orden_influencia,
-    fill_value=0
-)
-
-tabla_terminal.to_csv(
-    CONTINGENCIA_TERMINAL,
-    encoding="utf-8-sig"
-)
+def resultado(nombre, prueba, variable, n, estadistico, p, medida, efecto, **extras):
+    fila = {
+        "Analisis": nombre, "Prueba": prueba, "Variable_1": variable,
+        "Variable_2": "Influencia_Traslado", "N": n, "Estadistico": estadistico,
+        "Grados_Libertad": np.nan, "P_Valor": p,
+        "Significativo_005": ("Si" if p < 0.05 else "No") if np.isfinite(p) else "No evaluable",
+        "Medida_Efecto": medida, "Efecto": efecto,
+        "Interpretacion_Efecto": interpretar_efecto(efecto, spearman=medida == "Rho de Spearman"),
+        "Minimo_Esperado": np.nan, "Pct_Celdas_Esperadas_Menor_5": np.nan,
+    }
+    fila.update(extras)
+    return fila
 
 
-# ============================================================
-# 7. SPEARMAN:
-#    IMPORTANCIA DE UBICACIÓN VS INFLUENCIA DEL TRASLADO
-# ============================================================
-
-orden_influencia_numerico = {
-    "Nada": 1,
-    "Poco": 2,
-    "Moderadamente": 3,
-    "Bastante": 4,
-    "Mucho": 5,
-}
-
-datos_spearman = encuesta[
-    ["Importancia_Ubicacion_1a5", "Influencia_Traslado"]
-].dropna().copy()
-
-datos_spearman["Influencia_Numerica"] = (
-    datos_spearman["Influencia_Traslado"]
-    .map(orden_influencia_numerico)
-)
-
-datos_spearman = datos_spearman.dropna(
-    subset=["Influencia_Numerica"]
-)
-
-rho, p_spearman = spearmanr(
-    datos_spearman["Importancia_Ubicacion_1a5"],
-    datos_spearman["Influencia_Numerica"]
-)
-
-resultado_spearman = {
-    "Analisis": "Importancia de ubicación vs influencia del traslado",
-    "Prueba": "Correlación de Spearman",
-    "Variable_1": "Importancia_Ubicacion_1a5",
-    "Variable_2": "Influencia_Traslado",
-    "N": len(datos_spearman),
-    "Estadistico": round(float(rho), 4),
-    "Grados_Libertad": pd.NA,
-    "P_Valor": round(float(p_spearman), 8),
-    "Significativo_005": "Sí" if p_spearman < 0.05 else "No",
-    "Medida_Efecto": "Rho de Spearman",
-    "Efecto": round(float(rho), 4),
-    "Interpretacion_Efecto": interpretar_rho(rho),
-    "Minimo_Esperado": pd.NA,
-    "Pct_Celdas_Esperadas_Menor_5": pd.NA,
-}
-
-
-# ============================================================
-# 8. GUARDAR RESULTADOS INFERENCIALES
-# ============================================================
-
-resultados = pd.DataFrame([
-    resultado_chi,
-    resultado_spearman,
-])
-
-resultados.to_csv(
-    RESULTADOS_INFERENCIA,
-    index=False,
-    encoding="utf-8-sig"
-)
-
-
-# ============================================================
-# 9. RESUMEN TXT
-# ============================================================
-
-with open(
-    RESUMEN_TXT,
-    "w",
-    encoding="utf-8"
-) as archivo:
-
-    archivo.write(
-        "ANÁLISIS ESTADÍSTICO FINAL\n"
-        "===============================================\n\n"
+def analizar_asociaciones(encuesta):
+    tabla = pd.crosstab(encuesta["Uso_Terminal_Buses"], encuesta["Influencia_Traslado"])
+    tabla = tabla.reindex(index=["No", "S\u00ed"], columns=INFLUENCIA, fill_value=0)
+    # Las categorias vacias se conservan al exportar, pero no entran en el contraste.
+    observados = tabla.loc[tabla.sum(axis=1) > 0, tabla.sum(axis=0) > 0]
+    chi2 = p_chi = gl = v = minimo = porcentaje = np.nan
+    if min(observados.shape) >= 2:
+        chi2, p_chi, gl, esperados = chi2_contingency(observados, correction=False)
+        v = np.sqrt(chi2 / (len(encuesta) * (min(observados.shape) - 1)))
+        minimo = float(esperados.min())
+        porcentaje = float(100 * (esperados < 5).mean())
+    chi = resultado(
+        "Uso de terminal vs influencia del traslado", "Chi-cuadrado", "Uso_Terminal_Buses",
+        len(encuesta), chi2, p_chi, "V de Cramer", v, Grados_Libertad=gl,
+        Minimo_Esperado=minimo, Pct_Celdas_Esperadas_Menor_5=porcentaje,
     )
-
-    archivo.write("DATOS DEL HOTEL\n")
-    archivo.write("------------------------------\n")
-    archivo.write(f"Estadías: {n_estadias:,}\n")
-    archivo.write(f"Huéspedes acumulados: {total_huespedes:,}\n")
-    archivo.write(f"Noches vendidas: {total_noches:,}\n")
-    archivo.write(f"Estancia media: {estancia_media:.2f} noches\n")
-    archivo.write(f"Monto cobrado total: Bs {monto_total:,.2f}\n")
-    archivo.write(
-        f"Tarifa efectiva media por noche: "
-        f"Bs {tarifa_efectiva_noche:.2f}\n"
+    x = encuesta["Importancia_Ubicacion_1a5"]
+    y = encuesta["Influencia_Traslado"].map(dict(zip(INFLUENCIA, range(1, 6))))
+    rho = p_spearman = np.nan
+    if len(encuesta) >= 3 and x.nunique() > 1 and y.nunique() > 1:
+        rho, p_spearman = spearmanr(x, y, alternative="two-sided", nan_policy="raise")
+    spearman = resultado(
+        "Importancia de ubicacion vs influencia del traslado", "Correlacion de Spearman",
+        "Importancia_Ubicacion_1a5", len(encuesta), rho, p_spearman, "Rho de Spearman", rho,
     )
-    archivo.write(
-        f"Huéspedes nacionales: {pct_nacionales:.2f}%\n\n"
-    )
-
-    archivo.write("ENCUESTA\n")
-    archivo.write("------------------------------\n")
-    archivo.write(f"Encuestas analizadas: {n_encuestas}\n")
-    archivo.write(
-        f"Usó la Terminal de Buses: "
-        f"{uso_terminal_si} ({pct_uso_terminal:.2f}%)\n"
-    )
-    archivo.write(
-        f"Ubicación importante o muy importante: "
-        f"{ubicacion_importante} "
-        f"({pct_ubicacion_importante:.2f}%)\n"
-    )
-    archivo.write(
-        f"Influencia bastante o mucho: "
-        f"{influencia_alta} "
-        f"({pct_influencia_alta:.2f}%)\n"
-    )
-    archivo.write(
-        f"Influencia moderada o mayor: "
-        f"{influencia_moderada_o_mas} "
-        f"({pct_influencia_moderada_o_mas:.2f}%)\n\n"
-    )
-
-    archivo.write("INFERENCIA\n")
-    archivo.write("------------------------------\n")
-    archivo.write(
-        "Uso de terminal vs influencia del traslado\n"
-    )
-    archivo.write(
-        f"Chi2 = {resultado_chi['Estadistico']}\n"
-    )
-    archivo.write(
-        f"gl = {resultado_chi['Grados_Libertad']}\n"
-    )
-    archivo.write(
-        f"p = {resultado_chi['P_Valor']}\n"
-    )
-    archivo.write(
-        f"V de Cramér = {resultado_chi['Efecto']} "
-        f"({resultado_chi['Interpretacion_Efecto']})\n"
-    )
-    archivo.write(
-        f"Mínimo esperado = "
-        f"{resultado_chi['Minimo_Esperado']}\n\n"
-    )
-
-    archivo.write(
-        "Importancia de ubicación vs influencia del traslado\n"
-    )
-    archivo.write(
-        f"Rho de Spearman = {rho:.4f}\n"
-    )
-    archivo.write(
-        f"p = {p_spearman:.8f}\n"
-    )
-    archivo.write(
-        f"Intensidad = {interpretar_rho(rho)}\n"
-    )
+    return pd.DataFrame([chi, spearman]), tabla
 
 
-# ============================================================
-# 10. MOSTRAR RESULTADOS
-# ============================================================
+def ejecutar(entrada, salida):
+    estadias = cargar_csv(
+        entrada / "Estadias_Limpias_Final.csv", COLUMNAS_ESTADIAS, "Nro_Estadia",
+        fechas=["Fecha_CheckIn", "Fecha_CheckOut"],
+    )
+    habitaciones = cargar_csv(entrada / "Habitaciones_Limpias_Final.csv", ["Habitacion"], "Habitacion")
+    encuesta = cargar_csv(
+        entrada / "Encuesta_Limpia_Final.csv", ["Nro_Encuesta", "Fecha_Encuesta", *VARIABLES_ENCUESTA],
+        "Nro_Encuesta", fechas=["Fecha_Encuesta"],
+    )
+    validar_datos(estadias, habitaciones, encuesta)
+    hotel = resumir_hotel(estadias, habitaciones)
+    frecuencias, indicadores = resumir_encuesta(encuesta)
+    inferencia, tabla = analizar_asociaciones(encuesta)
+    archivos = {
+        "Resumen_Hotel.csv": hotel,
+        "Resumen_Mensual_Hotel.csv": resumir_meses(estadias),
+        "Frecuencias_Encuesta.csv": frecuencias,
+        "Tabla_UsoTerminal_vs_Influencia.csv": tabla,
+        "Analisis_Estadistico_Final.csv": inferencia,
+    }
+    salida.mkdir(parents=True, exist_ok=True)
+    for nombre, datos in archivos.items():
+        datos.to_csv(salida / nombre, index=nombre.startswith("Tabla_"), encoding="utf-8-sig")
+    vista = inferencia[["Prueba", "N", "Estadistico", "P_Valor", "Efecto", "Significativo_005"]]
+    texto = (
+        "ANALISIS ESTADISTICO FINAL\n\n"
+        f"DATOS DEL HOTEL\n{hotel.to_string(index=False)}\n\n"
+        f"ENCUESTA (N = {len(encuesta)})\n{indicadores}\n\n"
+        f"ASOCIACIONES\n{vista.to_string(index=False, float_format=lambda v: f'{v:.6g}')}\n\n"
+        "Fuente: bases limpias entregadas por el personal del hotel.\n"
+        "Las noches son de habitacion. Los huespedes acumulados no son personas unicas.\n"
+        "La tarifa efectiva expresa monto cobrado por noche. No mide utilidad.\n"
+        "Los CSV conservan precision: un resultado no evaluable se deja vacio.\n"
+        "Los valores p son asintoticos. Revisar las frecuencias esperadas de chi-cuadrado.\n"
+        "La asociacion no demuestra causalidad ni garantiza representatividad.\n"
+    )
+    if inferencia.iloc[0]["Minimo_Esperado"] < 5:
+        texto += "Atencion: hay frecuencias esperadas menores que cinco. Revisar la aproximacion.\n"
+    (salida / "Resumen_Analisis_Estadistico.txt").write_text(texto, encoding="utf-8")
+    print(texto)
+    print(f"Se guardaron seis archivos en {salida.resolve()}")
 
-print("\n==============================================")
-print("ANÁLISIS ESTADÍSTICO FINAL TERMINADO")
-print("==============================================\n")
 
-print(resumen_hotel.to_string(index=False))
+def main():
+    carpeta = Path(__file__).resolve().parent
+    en_paquete = carpeta.name == "03_SCRIPTS"
+    base = carpeta.parent if en_paquete else carpeta
+    parser = argparse.ArgumentParser(description="Analiza las bases limpias del hotel.")
+    parser.add_argument("--entrada", type=Path, default=base / "02_LIMPIOS")
+    parser.add_argument("--salida", type=Path, default=base / ("04_RESULTADOS" if en_paquete else "03_RESULTADOS"))
+    args = parser.parse_args()
+    if args.entrada.resolve() == args.salida.resolve():
+        parser.error("Las carpetas de entrada y salida deben ser distintas.")
+    try:
+        ejecutar(args.entrada, args.salida)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"Error: {error}\n")
 
-print("\nIndicadores de encuesta:")
-print(
-    f"- Uso de terminal: "
-    f"{pct_uso_terminal:.2f}%"
-)
-print(
-    f"- Ubicación importante/muy importante: "
-    f"{pct_ubicacion_importante:.2f}%"
-)
-print(
-    f"- Influencia bastante/mucho: "
-    f"{pct_influencia_alta:.2f}%"
-)
-print(
-    f"- Influencia moderada o mayor: "
-    f"{pct_influencia_moderada_o_mas:.2f}%"
-)
 
-print("\nResultados inferenciales:")
-print(resultados.to_string(index=False))
-
-print("\nArchivos creados:")
-print("✓", RESUMEN_HOTEL)
-print("✓", RESUMEN_MENSUAL)
-print("✓", FRECUENCIAS_ENCUESTA)
-print("✓", CONTINGENCIA_TERMINAL)
-print("✓", RESULTADOS_INFERENCIA)
-print("✓", RESUMEN_TXT)
+if __name__ == "__main__":
+    main()

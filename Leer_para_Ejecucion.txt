@@ -1,0 +1,25 @@
+Como ejecutar el proyecto
+
+Necesitas Python 3.12. Guarda los scripts en 03_SCRIPTS y estos CSV en 01_RAW:
+- 01_Estadias_2025_Ago2026.csv
+- 02_Encuestas_2026.csv
+- 04_Habitaciones_59.csv
+
+Abre la terminal en la carpeta principal del proyecto.
+
+Preparacion en Mac (la primera vez):
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install "pandas==2.2.3" "numpy==2.3.5" "scipy==1.17.0"
+
+Ejecuta estos comandos en orden, uno a la vez:
+python 03_SCRIPTS/limpiar_estadias_habitaciones.py
+python 03_SCRIPTS/limpiar_encuesta.py
+python 03_SCRIPTS/analisis_estadistico_final.py
+
+Las bases limpias quedan en 02_LIMPIOS y el analisis en 04_RESULTADOS.
+Los archivos de salida se crean automaticamente y se reemplazan al repetir
+la ejecucion. Si aparece un error, resuelvelo antes de continuar.
+
+Cuando abras otra terminal, activa el entorno con source .venv/bin/activate.
+Si actualizas los CSV, vuelve a ejecutar los tres scripts en el mismo orden.

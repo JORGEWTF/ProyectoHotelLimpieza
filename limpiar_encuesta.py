@@ -1,394 +1,139 @@
-# -*- coding: utf-8 -*-
-"""
-LIMPIEZA DE ENCUESTA 2026
-Cuestionario breve de experiencia del huésped.
+"""Limpieza de encuestas anonimas entregadas por el personal del hotel."""
 
-Coloca este script en la misma carpeta que:
-- 02_Encuestas_2026.csv
-
-También acepta:
-- 02_Encuestas_2026_SIN_ULTIMA_COLUMNA.csv
-
-Genera:
-- 02_LIMPIOS/Encuesta_Limpia_Final.csv
-- 02_LIMPIOS/Auditoria_Limpieza_Encuesta.csv
-
-IMPORTANTE:
-La encuesta es anónima, por lo que NO se intenta unir cada
-respuesta con una estadía específica.
-"""
-
-import pandas as pd
+import argparse
 from pathlib import Path
 
-# ============================================================
-# CONFIGURACIÓN
-# ============================================================
+import pandas as pd
 
-BASE = Path(__file__).resolve().parent
-
-CANDIDATOS = [
-    BASE / "02_Encuestas_2026_SIN_ULTIMA_COLUMNA.csv",
-    BASE / "02_Encuestas_2026.csv",
+COLUMNAS = [
+    "Nro_Encuesta", "Fecha_Encuesta", "Motivo_Viaje", "Medio_Llegada",
+    "Motivo_Eleccion_Hotel", "Importancia_Ubicacion_1a5",
+    "Uso_Terminal_Buses", "Influencia_Traslado",
 ]
-
-RAW_ENCUESTA = next(
-    (p for p in CANDIDATOS if p.exists()),
-    None
-)
-
-if RAW_ENCUESTA is None:
-    raise FileNotFoundError(
-        "No se encontró 02_Encuestas_2026.csv ni "
-        "02_Encuestas_2026_SIN_ULTIMA_COLUMNA.csv"
-    )
-
-SALIDA = BASE / "02_LIMPIOS"
-SALIDA.mkdir(exist_ok=True)
-
-ARCHIVO_FINAL = SALIDA / "Encuesta_Limpia_Final.csv"
-ARCHIVO_AUDITORIA = SALIDA / "Auditoria_Limpieza_Encuesta.csv"
+CATALOGOS = {
+    "Motivo_Viaje": [
+        "Trabajo / negocios", "Turismo / vacaciones", "Salud",
+        "Visita a familiares o amigos", "Estudios / tr\u00e1mites", "Otro",
+    ],
+    "Medio_Llegada": ["Bus", "Avi\u00f3n", "Veh\u00edculo particular", "Otro"],
+    "Motivo_Eleccion_Hotel": [
+        "Precio", "Ubicaci\u00f3n", "Recomendaci\u00f3n", "Ya me hosped\u00e9 anteriormente",
+        "Disponibilidad de habitaci\u00f3n", "Otro",
+    ],
+    "Uso_Terminal_Buses": ["S\u00ed", "No"],
+    "Influencia_Traslado": ["Nada", "Poco", "Moderadamente", "Bastante", "Mucho"],
+}
 
 
-# ============================================================
-# FUNCIONES
-# ============================================================
-
-def limpiar_texto(serie):
+def normalizar_claves(serie):
     return (
-        serie.astype("string")
-        .str.strip()
-        .str.replace(r"\s+", " ", regex=True)
-    )
-
-
-def normalizar_por_mapa(serie, mapa):
-    serie = limpiar_texto(serie)
-
-    mapa_cf = {
-        str(k).strip().casefold(): v
-        for k, v in mapa.items()
-    }
-
-    return serie.map(
-        lambda x: mapa_cf.get(str(x).casefold(), x)
-        if pd.notna(x)
-        else pd.NA
+        serie.astype("string").str.casefold().str.normalize("NFKD")
+        .str.replace(r"[\u0300-\u036f]", "", regex=True)
+        .str.replace(r"\s*/\s*", "/", regex=True)
     )
 
 
 def convertir_fecha(serie):
-    resultado = pd.Series(
-        pd.NaT,
-        index=serie.index,
-        dtype="datetime64[ns]"
-    )
-
+    fechas = pd.Series(pd.NaT, index=serie.index, dtype="datetime64[ns]")
     for formato in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
-        faltan = resultado.isna()
+        pendientes = fechas.isna()
+        fechas.loc[pendientes] = pd.to_datetime(
+            serie.loc[pendientes], format=formato, errors="coerce"
+        )
+    return fechas
 
-        if not faltan.any():
-            break
 
-        convertido = pd.to_datetime(
-            serie.loc[faltan].astype("string").str.strip(),
-            format=formato,
-            errors="coerce"
+def limpiar_encuesta(archivo):
+    datos = pd.read_csv(archivo, dtype="string", encoding="utf-8-sig")
+    faltantes = set(COLUMNAS) - set(datos.columns)
+    if faltantes:
+        raise ValueError(f"Faltan columnas en la encuesta: {sorted(faltantes)}.")
+
+    filas_raw = len(datos)
+    auxiliares = [columna for columna in datos.columns if columna not in COLUMNAS]
+    datos = datos[COLUMNAS].copy()
+    for columna in COLUMNAS:
+        datos[columna] = (
+            datos[columna].str.strip().str.replace(r"\s+", " ", regex=True)
+            .replace("", pd.NA)
         )
 
-        resultado.loc[faltan] = convertido
+    datos["Fecha_Encuesta"] = convertir_fecha(datos["Fecha_Encuesta"])
+    for columna in ("Nro_Encuesta", "Importancia_Ubicacion_1a5"):
+        datos[columna] = pd.to_numeric(datos[columna], errors="coerce").replace(
+            [float("inf"), -float("inf")], pd.NA
+        )
 
-    return resultado
+    for columna, opciones in CATALOGOS.items():
+        mapa = dict(zip(normalizar_claves(pd.Series(opciones)), opciones))
+        if columna == "Uso_Terminal_Buses":
+            mapa.update({"1": "S\u00ed", "0": "No", "1.0": "S\u00ed", "0.0": "No"})
+        datos[columna] = normalizar_claves(datos[columna]).map(mapa)
 
+    identificadores = datos["Nro_Encuesta"]
+    problemas = pd.DataFrame({
+        "Fechas invalidas": datos["Fecha_Encuesta"].isna(),
+        "IDs invalidos": ~(
+            identificadores.gt(0) & identificadores.lt(2**63)
+            & identificadores.mod(1).eq(0)
+        ).fillna(False),
+        "Importancia fuera de rango": ~datos["Importancia_Ubicacion_1a5"].isin(range(1, 6)),
+        "Categorias invalidas": datos[list(CATALOGOS)].isna().any(axis=1),
+    })
+    invalidos = problemas.any(axis=1)
+    validos = datos.loc[~invalidos].copy()
 
-# ============================================================
-# CATÁLOGOS DE RESPUESTAS
-# ============================================================
+    # Se conserva la primera respuesta valida de cada ID.
+    duplicados = validos["Nro_Encuesta"].duplicated(keep="first")
+    limpios = validos.loc[~duplicados].copy()
+    for columna in ("Nro_Encuesta", "Importancia_Ubicacion_1a5"):
+        limpios[columna] = limpios[columna].astype("int64")
+    limpios["Fecha_Encuesta"] = limpios["Fecha_Encuesta"].dt.strftime("%Y-%m-%d")
+    limpios = limpios.sort_values(["Fecha_Encuesta", "Nro_Encuesta"]).reset_index(drop=True)
 
-MAPA_MOTIVO_VIAJE = {
-    "trabajo / negocios": "Trabajo / negocios",
-    "trabajo/negocios": "Trabajo / negocios",
-    "turismo / vacaciones": "Turismo / vacaciones",
-    "turismo/vacaciones": "Turismo / vacaciones",
-    "salud": "Salud",
-    "visita a familiares o amigos": "Visita a familiares o amigos",
-    "estudios / trámites": "Estudios / trámites",
-    "estudios/trámites": "Estudios / trámites",
-    "estudios / tramites": "Estudios / trámites",
-    "otro": "Otro",
-}
-
-MAPA_MEDIO = {
-    "bus": "Bus",
-    "avión": "Avión",
-    "avion": "Avión",
-    "vehículo particular": "Vehículo particular",
-    "vehiculo particular": "Vehículo particular",
-    "otro": "Otro",
-}
-
-MAPA_ELECCION = {
-    "precio": "Precio",
-    "ubicación": "Ubicación",
-    "ubicacion": "Ubicación",
-    "recomendación": "Recomendación",
-    "recomendacion": "Recomendación",
-    "ya me hospedé anteriormente": "Ya me hospedé anteriormente",
-    "ya me hospede anteriormente": "Ya me hospedé anteriormente",
-    "disponibilidad de habitación": "Disponibilidad de habitación",
-    "disponibilidad de habitacion": "Disponibilidad de habitación",
-    "otro": "Otro",
-}
-
-MAPA_SI_NO = {
-    "sí": "Sí",
-    "si": "Sí",
-    "1": "Sí",
-    "no": "No",
-    "0": "No",
-}
-
-MAPA_INFLUENCIA = {
-    "nada": "Nada",
-    "poco": "Poco",
-    "moderadamente": "Moderadamente",
-    "bastante": "Bastante",
-    "mucho": "Mucho",
-}
+    indicadores = {
+        "Encuestas RAW": filas_raw,
+        "Columnas auxiliares eliminadas": ", ".join(auxiliares) or "Ninguna",
+        "IDs duplicados eliminados": int(duplicados.sum()),
+        **{nombre: int(problemas[nombre].sum()) for nombre in problemas},
+        "Registros invalidos eliminados": int(invalidos.sum()),
+        "Encuestas finales": len(limpios),
+        "Encuestas con uso de terminal = Si": int(limpios["Uso_Terminal_Buses"].eq("S\u00ed").sum()),
+        "Encuestas con uso de terminal = No": int(limpios["Uso_Terminal_Buses"].eq("No").sum()),
+    }
+    auditoria = pd.DataFrame(indicadores.items(), columns=["Indicador", "Resultado"])
+    return limpios, auditoria
 
 
-# ============================================================
-# 1. CARGAR
-# ============================================================
+def main():
+    parser = argparse.ArgumentParser(description="Limpieza de la encuesta de huespedes.")
+    parser.add_argument("--entrada", type=Path, help="Archivo CSV de encuestas.")
+    parser.add_argument("--salida", type=Path, help="Carpeta para los archivos limpios.")
+    args = parser.parse_args()
 
-df = pd.read_csv(RAW_ENCUESTA)
+    base = Path(__file__).resolve().parent
+    carpeta_datos = base
+    if base.name == "03_SCRIPTS":
+        base = base.parent
+        carpeta_datos = base / "01_RAW"
 
-filas_raw = len(df)
+    archivo = args.entrada or carpeta_datos / "02_Encuestas_2026.csv"
+    if not archivo.is_file():
+        raise FileNotFoundError(f"No se encontro: {archivo}")
 
-# Si accidentalmente quedó una columna auxiliar, se elimina.
-columnas_auxiliares_eliminadas = []
+    limpios, auditoria = limpiar_encuesta(archivo)
+    salida = args.salida or base / "02_LIMPIOS"
+    salida.mkdir(parents=True, exist_ok=True)
+    for nombre, tabla in {
+        "Encuesta_Limpia_Final.csv": limpios,
+        "Auditoria_Limpieza_Encuesta.csv": auditoria,
+    }.items():
+        tabla.to_csv(salida / nombre, index=False, encoding="utf-8-sig")
 
-for columna in ["Tipo_Dato"]:
-    if columna in df.columns:
-        columnas_auxiliares_eliminadas.append(columna)
-        df = df.drop(columns=[columna])
-
-
-# ============================================================
-# 2. VALIDAR ESTRUCTURA
-# ============================================================
-
-columnas_finales = [
-    "Nro_Encuesta",
-    "Fecha_Encuesta",
-    "Motivo_Viaje",
-    "Medio_Llegada",
-    "Motivo_Eleccion_Hotel",
-    "Importancia_Ubicacion_1a5",
-    "Uso_Terminal_Buses",
-    "Influencia_Traslado",
-]
-
-faltan = set(columnas_finales) - set(df.columns)
-
-if faltan:
-    raise ValueError(
-        f"Faltan columnas en la encuesta: {sorted(faltan)}"
-    )
+    print(f"Archivo procesado: {archivo.name}")
+    print(auditoria.to_string(index=False))
+    print(f"Archivos guardados en: {salida.resolve()}")
 
 
-# ============================================================
-# 3. LIMPIEZA GENERAL
-# ============================================================
-
-for columna in df.select_dtypes(include=["object", "string"]).columns:
-    df[columna] = limpiar_texto(df[columna])
-
-df["Fecha_Encuesta"] = convertir_fecha(
-    df["Fecha_Encuesta"]
-)
-
-df["Nro_Encuesta"] = pd.to_numeric(
-    df["Nro_Encuesta"],
-    errors="coerce"
-)
-
-df["Importancia_Ubicacion_1a5"] = pd.to_numeric(
-    df["Importancia_Ubicacion_1a5"],
-    errors="coerce"
-)
-
-
-# ============================================================
-# 4. NORMALIZAR CATEGORÍAS
-# ============================================================
-
-df["Motivo_Viaje"] = normalizar_por_mapa(
-    df["Motivo_Viaje"],
-    MAPA_MOTIVO_VIAJE
-)
-
-df["Medio_Llegada"] = normalizar_por_mapa(
-    df["Medio_Llegada"],
-    MAPA_MEDIO
-)
-
-df["Motivo_Eleccion_Hotel"] = normalizar_por_mapa(
-    df["Motivo_Eleccion_Hotel"],
-    MAPA_ELECCION
-)
-
-df["Uso_Terminal_Buses"] = normalizar_por_mapa(
-    df["Uso_Terminal_Buses"],
-    MAPA_SI_NO
-)
-
-df["Influencia_Traslado"] = normalizar_por_mapa(
-    df["Influencia_Traslado"],
-    MAPA_INFLUENCIA
-)
-
-
-# ============================================================
-# 5. VALIDACIONES
-# ============================================================
-
-duplicados_id = int(
-    df["Nro_Encuesta"].duplicated(keep="first").sum()
-)
-
-# Solo se elimina por ID repetido.
-# Dos personas pueden responder exactamente igual y ambas son válidas.
-df = (
-    df.drop_duplicates(
-        subset=["Nro_Encuesta"],
-        keep="first"
-    )
-    .copy()
-)
-
-fecha_invalida = df["Fecha_Encuesta"].isna()
-
-id_invalido = (
-    df["Nro_Encuesta"].isna()
-    |
-    (df["Nro_Encuesta"] <= 0)
-)
-
-importancia_fuera_rango = (
-    df["Importancia_Ubicacion_1a5"].isna()
-    |
-    ~df["Importancia_Ubicacion_1a5"].between(1, 5)
-)
-
-categorias_invalidas = (
-    ~df["Uso_Terminal_Buses"].isin(["Sí", "No"])
-    |
-    ~df["Influencia_Traslado"].isin([
-        "Nada",
-        "Poco",
-        "Moderadamente",
-        "Bastante",
-        "Mucho"
-    ])
-)
-
-cantidad_fecha_invalida = int(fecha_invalida.sum())
-cantidad_id_invalido = int(id_invalido.sum())
-cantidad_importancia_invalida = int(importancia_fuera_rango.sum())
-cantidad_categoria_invalida = int(categorias_invalidas.sum())
-
-problema = (
-    fecha_invalida
-    |
-    id_invalido
-    |
-    importancia_fuera_rango
-    |
-    categorias_invalidas
-)
-
-registros_invalidos = int(problema.sum())
-
-# Los registros no válidos se excluyen del archivo limpio.
-df = df.loc[~problema].copy()
-
-
-# ============================================================
-# 6. FORMATOS FINALES
-# ============================================================
-
-df["Nro_Encuesta"] = df["Nro_Encuesta"].astype(int)
-df["Importancia_Ubicacion_1a5"] = (
-    df["Importancia_Ubicacion_1a5"].astype(int)
-)
-df["Fecha_Encuesta"] = (
-    df["Fecha_Encuesta"].dt.strftime("%Y-%m-%d")
-)
-
-df = (
-    df[columnas_finales]
-    .sort_values(["Fecha_Encuesta", "Nro_Encuesta"])
-    .reset_index(drop=True)
-)
-
-
-# ============================================================
-# 7. AUDITORÍA
-# ============================================================
-
-auditoria = pd.DataFrame([
-    {"Indicador": "Encuestas RAW", "Resultado": filas_raw},
-    {
-        "Indicador": "Columnas auxiliares eliminadas",
-        "Resultado": ", ".join(columnas_auxiliares_eliminadas)
-        if columnas_auxiliares_eliminadas
-        else "Ninguna"
-    },
-    {"Indicador": "IDs duplicados eliminados", "Resultado": duplicados_id},
-    {"Indicador": "Fechas inválidas", "Resultado": cantidad_fecha_invalida},
-    {"Indicador": "IDs inválidos", "Resultado": cantidad_id_invalido},
-    {
-        "Indicador": "Importancia fuera de rango",
-        "Resultado": cantidad_importancia_invalida
-    },
-    {
-        "Indicador": "Categorías inválidas",
-        "Resultado": cantidad_categoria_invalida
-    },
-    {"Indicador": "Registros inválidos eliminados", "Resultado": registros_invalidos},
-    {"Indicador": "Encuestas finales", "Resultado": len(df)},
-    {
-        "Indicador": "Encuestas con uso de terminal = Sí",
-        "Resultado": int((df["Uso_Terminal_Buses"] == "Sí").sum())
-    },
-    {
-        "Indicador": "Encuestas con uso de terminal = No",
-        "Resultado": int((df["Uso_Terminal_Buses"] == "No").sum())
-    },
-])
-
-
-# ============================================================
-# 8. GUARDAR
-# ============================================================
-
-df.to_csv(
-    ARCHIVO_FINAL,
-    index=False,
-    encoding="utf-8-sig"
-)
-
-auditoria.to_csv(
-    ARCHIVO_AUDITORIA,
-    index=False,
-    encoding="utf-8-sig"
-)
-
-print("\n====================================")
-print("LIMPIEZA DE ENCUESTA TERMINADA")
-print("====================================\n")
-print(auditoria.to_string(index=False))
-print("\nArchivos creados:")
-print("✓", ARCHIVO_FINAL)
-print("✓", ARCHIVO_AUDITORIA)
+if __name__ == "__main__":
+    main()
