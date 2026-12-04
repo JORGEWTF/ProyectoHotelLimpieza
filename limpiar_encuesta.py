@@ -49,7 +49,7 @@ def limpiar_encuesta(archivo):
     if faltantes:
         raise ValueError(f"Faltan columnas en la encuesta: {sorted(faltantes)}.")
 
-    filas_raw = len(datos)
+    filas_datos = len(datos)
     auxiliares = [columna for columna in datos.columns if columna not in COLUMNAS]
     datos = datos[COLUMNAS].copy()
     for columna in COLUMNAS:
@@ -92,7 +92,7 @@ def limpiar_encuesta(archivo):
     limpios = limpios.sort_values(["Fecha_Encuesta", "Nro_Encuesta"]).reset_index(drop=True)
 
     indicadores = {
-        "Encuestas RAW": filas_raw,
+        "Encuestas DATOS": filas_datos,
         "Columnas auxiliares eliminadas": ", ".join(auxiliares) or "Ninguna",
         "IDs duplicados eliminados": int(duplicados.sum()),
         **{nombre: int(problemas[nombre].sum()) for nombre in problemas},
@@ -115,7 +115,7 @@ def main():
     carpeta_datos = base
     if base.name == "03_SCRIPTS":
         base = base.parent
-        carpeta_datos = base / "01_RAW"
+        carpeta_datos = base / "01_DATOS"
 
     archivo = args.entrada or carpeta_datos / "02_Encuestas_2026.csv"
     if not archivo.is_file():

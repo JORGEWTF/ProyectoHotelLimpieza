@@ -185,8 +185,8 @@ def ejecutar(entrada, salida):
     estadias, revision, resumen_est = limpiar_estadias(estadias, habitaciones)
 
     indicadores = {
-        "Filas RAW estadias": filas_estadias,
-        "Filas RAW habitaciones": filas_habitaciones,
+        "Filas DATOS estadias": filas_estadias,
+        "Filas DATOS habitaciones": filas_habitaciones,
         "Duplicados de estadia eliminados": resumen_est.pop("Duplicados de estadia eliminados"),
         **resumen_hab,
         **resumen_est,
@@ -214,7 +214,7 @@ def main():
     en_scripts = carpeta.name == "03_SCRIPTS"
     base = carpeta.parent if en_scripts else carpeta
     parser = argparse.ArgumentParser(description="Limpieza de estadias y habitaciones.")
-    parser.add_argument("--entrada", type=Path, default=base / "01_RAW" if en_scripts else base)
+    parser.add_argument("--entrada", type=Path, default=base / "01_DATOS" if en_scripts else base)
     parser.add_argument("--salida", type=Path, default=base / "02_LIMPIOS")
     args = parser.parse_args()
     ejecutar(args.entrada, args.salida)
